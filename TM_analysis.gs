@@ -60,6 +60,9 @@ function TM_calculateMaoForAllDevices() {
  * @returns {Object} Analysis results
  */
 function TM_analyzeDevice(device, settings) {
+  // Do not let an iPhone fall through to the legacy gross-profit proxy.
+  if (TM_isIphone(device)) return TM_analyzeIphoneCosts(device);
+
   const result = {
     mao: 0,
     offerTarget: 0,
@@ -138,6 +141,118 @@ function TM_analyzeDevice(device, settings) {
   // Determine deal class
   result.dealClass = TM_classifyDeal(result.expectedProfit, result.profitMarginPercent, result.riskScore);
 
+  return result;
+}
+
+/** Identify iPhones even when import type was not populated. */
+function TM_isIphone(device) {
+  return /iphone/i.test([device['Device Type'], device['Model'], device['Title']].join(' '));
+}
+
+/**
+ * One-iPhone, pre-income-tax scenario. Inputs are explicit, not inferred from
+ * partner prices or grades. Currency amounts are non-negative USD numbers;
+ * purchase tax rates are decimals applied to the purchase price. Sale prices
+ * include only proceeds retained by the seller. Channel/payment fees are
+ * separate, precomputed amounts on the correct fee base for each scenario.
+ * Reserves are incremental return losses only; don't duplicate repair, fees,
+ * refunds, taxes, or shipping already included in another line.
+ *
+ * Required field names and evidence assertions are documented in the local
+ * fixture. Blank or invalid fields are unknown, not zero. The existing Sheets
+ * schema does not provide these fields; until supplied, analysis is PASS.
+ */
+function TM_analyzeIphoneCosts(device) {
+  const result = {
+    mao: null, offerTarget: null, expectedProfit: null,
+    profitMarginPercent: null, riskScore: 10, dealClass: 'PASS',
+    marketAdvantage: 0, estimatedResale: null, downsideNet: null,
+    roi: null, breakEvenBuyPrice: null, dealScore: null,
+    scoreMeets85: null, profitMeets100: null, qualifiedBuy: false,
+    status: 'HOLD', missing: []
+  };
+  const fields = [
+    'Asking Price', 'Expected Sale Proceeds', 'Downside Sale Proceeds',
+    'Purchase Tax Rate', 'Downside Purchase Tax Rate',
+    'Inbound Shipping', 'Downside Inbound Shipping',
+    'Selling Fees', 'Downside Selling Fees',
+    'Seller Taxes', 'Downside Seller Taxes',
+    'Outbound Shipping', 'Downside Outbound Shipping',
+    'Inspection and Repair', 'Downside Inspection and Repair',
+    'Labor', 'Downside Labor', 'Return Reserve', 'Downside Return Reserve'
+  ];
+  const values = {};
+  fields.forEach(function(name) {
+    const raw = device[name];
+    const number = typeof raw === 'number' ? raw :
+      (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
+    if (!Number.isFinite(number) || number < 0 ||
+        (/Tax Rate$/.test(name) && number > 1)) {
+      result.missing.push(name);
+    } else {
+      values[name] = number;
+    }
+  });
+  if (values['Asking Price'] === 0) result.missing.push('positive asking price');
+  if (values['Expected Sale Proceeds'] === 0 || values['Downside Sale Proceeds'] === 0 ||
+      values['Downside Sale Proceeds'] > values['Expected Sale Proceeds']) {
+    result.missing.push('valid base and downside proceeds');
+  }
+  const assertions = ['SKU Verified', 'Condition Verified', 'Ownership Verified',
+    'Financing Clear', 'Activation Lock Clear', 'Blacklist Clear', 'Comparable Sales Verified'];
+  assertions.forEach(function(name) {
+    if (device[name] !== true) result.missing.push(name);
+  });
+  if (typeof device['Model'] !== 'string' || !device['Model'].trim() ||
+      typeof device['Storage'] !== 'string' || !device['Storage'].trim() ||
+      /unknown/i.test(device['Model'] + ' ' + device['Storage'])) {
+    result.missing.push('exact model and storage');
+  }
+  if (!Number.isInteger(device['Comparable Sales Count']) || device['Comparable Sales Count'] < 3) {
+    result.missing.push('at least three comparable sales');
+  }
+  if (device['Final Grade'] === 'BLACKLISTED') result.missing.push('blacklisted device');
+  if (result.missing.length) return result;
+
+  const other = function(prefix) {
+    return ['Inbound Shipping', 'Selling Fees', 'Seller Taxes', 'Outbound Shipping',
+      'Inspection and Repair', 'Labor', 'Return Reserve'].reduce(function(sum, name) {
+      return sum + values[prefix + name];
+    }, 0);
+  };
+  const ask = values['Asking Price'];
+  const proceeds = values['Expected Sale Proceeds'];
+  const baseOther = other('');
+  const downOther = other('Downside ');
+  const totalCost = ask * (1 + values['Purchase Tax Rate']) + baseOther;
+  result.expectedProfit = proceeds - totalCost;
+  result.downsideNet = values['Downside Sale Proceeds'] -
+    ask * (1 + values['Downside Purchase Tax Rate']) - downOther;
+  result.estimatedResale = proceeds;
+  result.profitMarginPercent = result.expectedProfit / proceeds;
+  result.roi = totalCost > 0 ? result.expectedProfit / totalCost : null;
+  // Floor to cents so rounding cannot exceed the hurdle. A negative ceiling
+  // means there is no non-negative price that meets the target.
+  const floorCents = function(n) { return Math.floor(n * 100 + 1e-8) / 100; };
+  result.breakEvenBuyPrice = floorCents((proceeds - baseOther) / (1 + values['Purchase Tax Rate']));
+  result.mao = floorCents((proceeds - baseOther - 100) / (1 + values['Purchase Tax Rate']));
+  result.riskScore = TM_calculateRiskScore(device);
+  result.marketAdvantage = TM_calculateMarketAdvantage(ask, proceeds);
+  result.dealScore = TM_calculateDealScore({
+    'Expected Profit': result.expectedProfit,
+    'Profit Margin %': result.profitMarginPercent,
+    'Risk Score': result.riskScore,
+    'Market Advantage Score': result.marketAdvantage,
+    'Hot Seller?': device['Hot Seller?']
+  });
+  result.scoreMeets85 = result.dealScore >= 85; // unvalidated ranking, not a profit proxy
+  result.profitMeets100 = result.expectedProfit >= 100;
+  if (result.profitMeets100 && result.downsideNet > 0 && ask <= result.mao) {
+    result.status = 'CANDIDATE FOR REVIEW'; // not purchase authorization
+    result.dealClass = TM_classifyDeal(result.expectedProfit, result.profitMarginPercent, result.riskScore);
+  } else {
+    result.status = 'PASS';
+  }
   return result;
 }
 
@@ -434,7 +549,7 @@ function TM_updateMasterWithAnalysis(masterSheet, data, headerMap) {
     if (!colIndex) return;
 
     const values = data.map(function(device) {
-      return [device[colName] || ''];
+      return [device[colName] == null ? '' : device[colName]];
     });
 
     if (values.length > 0) {

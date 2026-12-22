@@ -44,11 +44,32 @@ function TM_rebuildVerdictSheet() {
     // Skip devices with no buyback value (unless we want to show them as PASS)
     // For now, include all for visibility
 
-    // Calculate deal score
-    const dealScore = TM_calculateDealScore(device);
-
-    // Create verdict entry
-    const verdictEntry = TM_createVerdictEntry(device, dealScore, settings);
+    // Recompute iPhones from current evidence, never trust a stale legacy class.
+    let scoredDevice = device;
+    let iphoneAnalysis = null;
+    if (TM_isIphone(device)) {
+      iphoneAnalysis = TM_analyzeIphoneCosts(device);
+      scoredDevice = Object.assign({}, device, {
+        'MAO': iphoneAnalysis.mao,
+        'Offer Target': iphoneAnalysis.offerTarget,
+        'Expected Profit': iphoneAnalysis.expectedProfit,
+        'Profit Margin %': iphoneAnalysis.profitMarginPercent,
+        'Risk Score': iphoneAnalysis.riskScore,
+        'Deal Class': iphoneAnalysis.dealClass,
+        'Market Advantage Score': iphoneAnalysis.marketAdvantage
+      });
+    }
+    // The heuristic score remains separate from the financial hurdle.
+    const dealScore = iphoneAnalysis ? iphoneAnalysis.dealScore : TM_calculateDealScore(device);
+    const verdictEntry = TM_createVerdictEntry(scoredDevice, dealScore, settings);
+    if (iphoneAnalysis) {
+      verdictEntry.offerTarget = iphoneAnalysis.offerTarget;
+      verdictEntry.expectedProfit = iphoneAnalysis.expectedProfit;
+      verdictEntry.profitMargin = iphoneAnalysis.profitMarginPercent;
+      verdictEntry.action = iphoneAnalysis.status === 'CANDIDATE FOR REVIEW' &&
+        iphoneAnalysis.dealClass !== 'PASS' ? TM_ACTIONS.HOLD : TM_ACTIONS.PASS;
+      verdictEntry.autoMessage = '';
+    }
 
     scoredDeals.push(verdictEntry);
   });
